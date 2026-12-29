@@ -1,3 +1,6 @@
+# Copyright 2026 Anthropic, PBC
+# SPDX-License-Identifier: Apache-2.0
+
 """
 Regex-based security pattern definitions for the security-guidance plugin.
 
@@ -6,13 +9,18 @@ side-effect-free so it can be imported in isolation.
 """
 from enum import IntEnum
 
+from crypto_config_patterns import CRYPTO_CONFIG_PATTERNS
+from crypto_patterns import CRYPTO_PATTERNS
+from crypto_languages import LANGUAGE_CRYPTO_PATTERNS
+from workflow_patterns import is_workflow, risky_edit, risky_workflow
+
 
 _JS_EXTS = (".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte")
 _PY_EXTS = (".py", ".pyi", ".ipynb")
 _DOC_EXTS = (".md", ".mdx", ".txt", ".rst", ".json", ".yaml", ".yml")
 
 
-_UNSAFE_DESERIALIZATION_REMINDER = """⚠️ Security Warning: Loading pickle data (or equivalents: cPickle, cloudpickle, dill, marshal, shelve, joblib, pandas.read_pickle, numpy with allow_pickle=True) from untrusted sources allows arbitrary code execution.
+_UNSAFE_DESERIALIZATION_REMINDER = """⚠️ Security Warning: Loading pickle data (or equivalents: cPickle, cloudpickle, dill, the standard library's .pyc serializer and its load()/loads(), shelve, joblib, pandas.read_pickle, numpy with allow_pickle=True) from untrusted sources allows arbitrary code execution.
 
 For simple data, prefer JSON or msgspec. For typed objects, prefer a schema-validated deserializer (msgspec.Struct, pydantic, marshmallow) that constructs only declared types.
 
@@ -26,13 +34,99 @@ _UNSAFE_TORCH_LOAD_REMINDER = """⚠️ Security Warning: torch.load() defaults 
 
 If the file only contains tensors and simple data structures, pass weights_only=True (or set TORCH_FORCE_WEIGHTS_ONLY_LOAD=1)."""
 
+
+def _call_args():
+    """Regex for the arguments of one call, read from just after its "(".
+
+    Steps over strings, comments and up to three levels of nested brackets as
+    units, across lines, so text that follows it is an argument of this call: not
+    of a nested one, not part of a comment, and not past the closing bracket.
+    Each alternative starts with a different character and every repeat is
+    bounded, so it cannot backtrack badly.
+    """
+    char = r"[^()\x22\x27#]"
+    string = r"\x22(?:[^\x22\\\n]|\\.){0,300}\x22|\x27(?:[^\x27\\\n]|\\.){0,300}\x27"
+    comment = r"#[^\n]{0,300}\n"
+    leaf = rf"{char}|{string}|{comment}"
+    group = rf"\((?:{leaf}){{0,200}}\)"
+    for _ in range(2):
+        group = rf"\((?:{leaf}|{group}){{0,200}}\)"
+    return rf"(?:{leaf}|{group}){{0,400}}"
+
+
+_CALL_ARGS = _call_args()
+
+
+def _page_function_call():
+    """Regex for Playwright's and Puppeteer's `$eval('selector', function`, read
+    from its "eval(". It runs the function, so nothing is evaluated from a string.
+
+    Both have to be written out in the call: a string with nothing put into it,
+    then a function. AngularJS `scope.$eval(expr)` and any other `$eval(` do not
+    match. Every repeat is bounded.
+    """
+    selector = r"\x22[^\x22\\\n]{0,300}\x22|\x27[^\x27\\\n]{0,300}\x27|`[^`$\\]{0,300}`"
+    arrow = r"(?:[\w$]{1,60}|\([^()]{0,200}\))\s{0,20}(?::[^=\n]{0,60})?=>"
+    return rf"eval\(\s{{0,200}}(?:{selector})\s{{0,20}},\s{{0,200}}(?:async\b\s{{0,20}})?(?:function\b|{arrow})"
+
+
+_PAGE_FUNCTION_CALL = _page_function_call()
+
+
+def _child_process_exec():
+    """`child_process.exec` and `execSync`, and `execFile` only next to a shell.
+
+    execFile() is what the warning recommends: it starts the program itself.
+    It runs a shell only with a `shell` option or a shell as the program, so
+    one of those has to be named shortly after the call, or before it (options
+    built first). Every repeat is bounded.
+    """
+    shell = (r"(?i:\b(?:shell\b(?![\x22\x27]?\s{0,20}:\s{0,20}false)|comspec\b)"
+             r"|[\x22\x27`/\\](?:(?:ba|z|da|k|a|fi|c|tc)?sh|cmd|powershell|pwsh)(?:\.exe)?[\x22\x27`])")
+    return (r"child_process\.exec(?!File)"
+            rf"|child_process\.execFile(?=[\s\S]{{0,400}}?{shell})"
+            rf"|{shell}[\s\S]{{0,400}}?child_process\.execFile")
+
+
+_CHILD_PROCESS_EXEC = _child_process_exec()
+
+
+def _safe_html_value():
+    """Regex for a value that puts no untrusted text in the page, read from just
+    after `innerHTML =`: a whole string written out in the code, or a plain
+    `DOMPurify.sanitize(value)`, with no options.
+
+    The value has to end there. `'<b>' + name`, `'' || html` and a string that
+    goes on with a method call do not match, nor does one cut off by the end of
+    an edit. Neither does text that looks like a string but is code that builds
+    code ("el.innerHTML = '" + html + "';"). Every repeat is bounded.
+    """
+    quote = r"[\x22\x27`]"
+    put_in = rf"(?!\$\{{|\{{\{{|<%|%s|{quote}\s{{0,5}}[+,.)]|[+,]\s{{0,5}}{quote})"
+    string = "|".join(
+        rf"{q}(?:{put_in}[^{q}\\{stop}]|\\.){{0,4000}}{q}"
+        for q, stop in ((r"\x22", r"\n"), (r"\x27", r"\n"), ("`", ""))
+    )
+    # A comma or spread would bring in options, which can allow scripts.
+    plain = r"(?:(?!\.\.\.)[^(){}\x22\x27`,]){0,200}"
+    inner = r"\([^(){}\x22\x27`]{0,200}\)"
+    sanitized = rf"DOMPurify\.sanitize\({plain}(?:{inner}{plain}){{0,3}}\)"
+    # A line break ends the value unless the next line carries on with an
+    # operator, a bracket, a template or a comment.
+    end = r"[^\S\n]{0,50}(?:[;,)}\]:]|\n\s{0,200}[\w$@#})\]])"
+    return rf"\s{{0,200}}(?:{string}|{sanitized}){end}"
+
+
+_SAFE_HTML_VALUE = _safe_html_value()
+
 # Security patterns configuration
 SECURITY_PATTERNS = [
     {
         "ruleName": "github_actions_workflow",
-        "path_check": lambda path: ".github/workflows/" in path
-        and (path.endswith(".yml") or path.endswith(".yaml")),
-        "reminder": """⚠️ Security Warning: You are editing a GitHub Actions workflow file. Be aware of these security risks:
+        "path_filter": is_workflow,
+        "check": risky_workflow,
+        "check_edit": risky_edit,
+        "reminder": """⚠️ Security Warning: This edit of a GitHub Actions workflow uses text or code that an outsider can control. Check for these risks:
 
 1. **Command Injection**: Never use untrusted input (like issue titles, PR descriptions, commit messages) directly in run: commands without proper escaping
 2. **Use environment variables**: Instead of ${{ github.event.issue.title }}, use env: with proper quoting
@@ -73,8 +167,8 @@ Other risky inputs to be careful with:
         # Gate to JS/TS files — bare `exec(` otherwise fires on Python's
         # exec() and on prose/docstrings mentioning exec.
         "path_filter": lambda p: p.endswith(_JS_EXTS),
-        "substrings": ["child_process.exec", "execSync("],
-        "regex": r"(?<![a-zA-Z0-9_\.])exec\(",
+        "substrings": ["execSync("],
+        "regex": r"(?<![a-zA-Z0-9_\.])exec\(|" + _CHILD_PROCESS_EXEC,
         "reminder": """⚠️ Security Warning: Using child_process.exec() can lead to command injection vulnerabilities.
 
 exec() runs the command string through a shell, so any user input interpolated into it can inject arbitrary commands. Prefer child_process.execFile() (or spawn()) with an argument array instead of building a shell string.
@@ -97,15 +191,18 @@ Only use exec() if you absolutely need shell features and the input is guarantee
         # JS-only construct: gate to JS/TS files so docs/.md and other prose
         # mentioning "new Function" don't trip the warning.
         "path_filter": lambda p: p.endswith(_JS_EXTS),
-        "substrings": ["new Function"],
+        # The whole word: `new FunctionRegistry()` is another class. The two names
+        # code gives to Function itself still count.
+        "regex": r"new Function(?:Constructor|Ctor)?(?![\w$])",
         "reminder": "\u26a0\ufe0f Security Warning: Using new Function() with string interpolation is a CODE INJECTION vulnerability. If any variable is concatenated or interpolated into the function body string, an attacker controlling that variable can execute arbitrary code. Use safe alternatives: for property access use obj[key] or array.reduce((o, k) => o[k], root); for computation use a safe expression parser. NEVER interpolate untrusted strings into new Function() bodies.",
     },
     {
         "ruleName": "eval_injection",
         # Lookbehind excludes `.` so method calls like PyTorch model.eval(),
-        # redis.eval(), spec.eval() don't match. Skip doc/prose files.
+        # redis.eval(), spec.eval() don't match. Playwright's page.$eval('selector',
+        # function) is left out too. Skip doc/prose files.
         "path_filter": lambda p: not p.endswith(_DOC_EXTS),
-        "regex": r"(?<![a-zA-Z0-9_\.])eval\(",
+        "regex": rf"(?<![a-zA-Z0-9_\.])(?!(?<=\$){_PAGE_FUNCTION_CALL})eval\(",
         "reminder": "⚠️ Security Warning: eval() executes arbitrary code and is a major security risk. Use JSON.parse() for data, ast.literal_eval() for Python literals, or a safe expression parser. If this is safe or is explicitly needed, briefly document that in a comment before continuing.",
     },
     {
@@ -128,7 +225,10 @@ Only use exec() if you absolutely need shell features and the input is guarantee
         # docs/example HTML, playground/self-contained skills that hardcode
         # innerHTML strings with zero user input (#410).
         "path_filter": lambda p: p.endswith(_JS_EXTS),
-        "substrings": [".innerHTML =", ".innerHTML="],
+        # An assignment, not a `==` or `===` comparison, and not of a value that
+        # is safe as written. `+=` always counts, and so does Vue's attribute
+        # `.innerHTML="name"`, where the string is code: nothing is before its dot.
+        "regex": rf"\.innerHTML\s*(?:\+=|=(?!=)(?!{_SAFE_HTML_VALUE}))|(?<![\w$)\]!?])\.innerHTML\s*=(?!=)",
         "reminder": "⚠️ Security Warning: Setting innerHTML with untrusted content can lead to XSS vulnerabilities. Use textContent for plain text or safe DOM methods for HTML content. If you need HTML support, consider using an HTML sanitizer library such as DOMPurify.",
     },
     {
@@ -188,7 +288,8 @@ Additionally, validate user inputs:
     },
     {
         "ruleName": "unsafe_yaml_load",
-        "regex": r"\byaml\.load\s*\((?![^)\n]{0,80}\bSafe)",
+        # Suppressed by SafeLoader or CSafeLoader among the call's own arguments.
+        "regex": rf"\byaml\.load\s*\((?![^)\n]{{0,80}}\bC?Safe|{_CALL_ARGS}\bC?SafeLoader\b)",
         "reminder": _UNSAFE_YAML_LOAD_REMINDER,
     },
     {
@@ -199,7 +300,7 @@ Additionally, validate user inputs:
     {
         "ruleName": "aes_ecb_mode",
         "regex": r"\bAES\.MODE_ECB\b|\bmodes\.ECB\s*\(|[\x22\x27]aes-\d+-ecb[\x22\x27]",
-        "reminder": "⚠️ Security Warning: Use AES-GCM or AES-CBC with HMAC. ECB mode leaks plaintext structure (identical blocks encrypt to identical ciphertext).",
+        "reminder": "⚠️ Security Warning: Use AES-256-GCM. ECB mode leaks plaintext structure (identical blocks encrypt to identical ciphertext).",
     },
     {
         "ruleName": "tls_verification_disabled",
@@ -230,7 +331,7 @@ Additionally, validate user inputs:
         "ruleName": "outerHTML_xss",
         # Browser DOM API: only meaningful in JS/TS source.
         "path_filter": lambda p: p.endswith(_JS_EXTS),
-        "substrings": [".outerHTML =", ".outerHTML="],
+        "regex": r"\.outerHTML\s*\+?=(?!=)",
         "reminder": "⚠️ Security Warning: Use textContent or sanitize with DOMPurify. outerHTML assignment is an XSS sink equivalent to innerHTML.",
     },
     {
@@ -254,9 +355,12 @@ Additionally, validate user inputs:
     },
     {
         "ruleName": "torch_unsafe_load",
-        # Suppressed by weights_only=True on the same line (within 200 chars). weights_only=False
-        # still triggers. Multi-line calls false-positive — same known limitation as unsafe_yaml_load.
-        "regex": r"(?:\btorch\.load|\.torch_load)\s*\((?![^)\n]{0,200}weights_only\s*=\s*True)",
+        # Suppressed by weights_only=True among the call's own arguments. weights_only=False
+        # still triggers.
+        "regex": (
+            r"(?:\btorch\.load|\.torch_load)\s*\("
+            rf"(?![^)\n]{{0,200}}weights_only\s*=\s*True|{_CALL_ARGS}\bweights_only\s*=\s*True)"
+        ),
         "reminder": _UNSAFE_TORCH_LOAD_REMINDER,
     },
     {
@@ -270,9 +374,15 @@ Additionally, validate user inputs:
         "ruleName": "pickle_wrapper_load",
         # Library APIs that unpickle without saying "pickle". numpy.load only triggers
         # when allow_pickle=True is explicit (defaults to False since numpy 1.16.3).
-        "regex": r"\bjoblib\.load\s*\(|\b(?:pd|pandas)\.read_pickle\s*\(|\.cloudpickle_load\s*\(|\b(?:np|numpy)\.load\s*\([^)\n]{0,200}allow_pickle\s*=\s*True",
+        "regex": (
+            r"\bjoblib\.load\s*\(|\b(?:pd|pandas)\.read_pickle\s*\(|\.cloudpickle_load\s*\("
+            rf"|\b(?:np|numpy)\.load\s*\((?:[^)\n]{{0,200}}|{_CALL_ARGS}\b)allow_pickle\s*=\s*True"
+        ),
         "reminder": _UNSAFE_DESERIALIZATION_REMINDER,
     },
+    *LANGUAGE_CRYPTO_PATTERNS,
+    *CRYPTO_PATTERNS,
+    *CRYPTO_CONFIG_PATTERNS,
 ]
 
 
@@ -310,6 +420,24 @@ class RuleId(IntEnum):
     TORCH_UNSAFE_LOAD = 23
     YAML_UNSAFE_LOAD_VARIANTS = 24
     PICKLE_WRAPPER_LOAD = 25
+    TIMING_UNSAFE_COMPARE = 26
+    WEAK_RANDOM_SECRET = 27
+    BROKEN_CIPHER = 28
+    FIXED_NONCE = 29
+    HASH_AS_MAC = 30
+    JWT_NOT_VERIFIED = 31
+    FALLBACK_VERIFICATION_KEY = 32
+    SERVER_NOT_VERIFIED = 33
+    WEAK_PASSWORD_HASH = 34
+    KEY_IN_CODE = 35
+    WEAK_KEY_SIZE = 36
+    OLD_TLS_VERSION = 37
+    TLS_1_2_ALLOWED = 38
+    SHORT_CIPHER_KEY = 39
+    SHORT_SIGNING_HASH = 40
+    SHORT_KEY = 41
+    QUANTUM_WEAK_KEY = 42
+    SMALL_POST_QUANTUM_KEY = 43
 
 
 _RULE_NAME_TO_ID = {
@@ -338,6 +466,24 @@ _RULE_NAME_TO_ID = {
     "torch_unsafe_load": RuleId.TORCH_UNSAFE_LOAD,
     "yaml_unsafe_load_variants": RuleId.YAML_UNSAFE_LOAD_VARIANTS,
     "pickle_wrapper_load": RuleId.PICKLE_WRAPPER_LOAD,
+    "timing_unsafe_compare": RuleId.TIMING_UNSAFE_COMPARE,
+    "weak_random_secret": RuleId.WEAK_RANDOM_SECRET,
+    "broken_cipher": RuleId.BROKEN_CIPHER,
+    "fixed_nonce": RuleId.FIXED_NONCE,
+    "hash_as_mac": RuleId.HASH_AS_MAC,
+    "jwt_not_verified": RuleId.JWT_NOT_VERIFIED,
+    "fallback_verification_key": RuleId.FALLBACK_VERIFICATION_KEY,
+    "server_not_verified": RuleId.SERVER_NOT_VERIFIED,
+    "weak_password_hash": RuleId.WEAK_PASSWORD_HASH,
+    "key_in_code": RuleId.KEY_IN_CODE,
+    "weak_key_size": RuleId.WEAK_KEY_SIZE,
+    "old_tls_version": RuleId.OLD_TLS_VERSION,
+    "tls_1_2_allowed": RuleId.TLS_1_2_ALLOWED,
+    "short_cipher_key": RuleId.SHORT_CIPHER_KEY,
+    "short_signing_hash": RuleId.SHORT_SIGNING_HASH,
+    "short_key": RuleId.SHORT_KEY,
+    "quantum_weak_key": RuleId.QUANTUM_WEAK_KEY,
+    "small_post_quantum_key": RuleId.SMALL_POST_QUANTUM_KEY,
 }
 
 # Fail loudly at import time if a pattern is added without a RuleId.
