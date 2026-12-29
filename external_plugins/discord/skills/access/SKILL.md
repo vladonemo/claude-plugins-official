@@ -155,12 +155,15 @@ no worker can wake one.
 ### `set <key> <value>`
 
 Delivery/UX config. Supported keys: `ackReaction`, `replyToMode`,
-`textChunkLimit`, `chunkMode`, `mentionPatterns`. Validate types:
+`textChunkLimit`, `chunkMode`, `mentionPatterns`, `dmUser`. Validate types:
 - `ackReaction`: string (emoji) or `""` to disable
 - `replyToMode`: `off` | `first` | `all`
 - `textChunkLimit`: number
 - `chunkMode`: `length` | `newline`
 - `mentionPatterns`: JSON array of regex strings
+- `dmUser`: user ID already in `allowFrom` (refuse otherwise), or `""` to
+  remove the key. It is who `chat_id: "dm"` means; only needed when
+  `allowFrom` has more than one user
 
 Read, set the key, write, confirm.
 

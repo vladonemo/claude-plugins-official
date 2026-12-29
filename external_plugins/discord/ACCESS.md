@@ -117,6 +117,12 @@ Configure outbound behavior with `/discord:access set <key> <value>`.
 
 **`chunkMode`** chooses the split strategy: `length` cuts exactly at the limit; `newline` prefers paragraph boundaries.
 
+**`dmUser`** is the user that `chat_id: "dm"` stands for, so the model does not have to retype a 19-digit ID on every reply. Leave it unset when `allowFrom` has one user: that user is the default. With several, set it, or `"dm"` is refused. It must be in `allowFrom` and grants nothing by itself.
+
+```
+/discord:access set dmUser 184695080709324800
+```
+
 ## Skill reference
 
 | Command | Effect |
@@ -129,7 +135,7 @@ Configure outbound behavior with `/discord:access set <key> <value>`.
 | `/discord:access policy allowlist` | Set `dmPolicy`. Values: `pairing`, `allowlist`, `disabled`. |
 | `/discord:access group add 846209781206941736` | Enable a guild channel. Flags: `--no-mention`, `--allow id1,id2`. |
 | `/discord:access group rm 846209781206941736` | Disable a guild channel. |
-| `/discord:access set ackReaction 🔨` | Set a config key: `ackReaction`, `replyToMode`, `textChunkLimit`, `chunkMode`, `mentionPatterns`. |
+| `/discord:access set ackReaction 🔨` | Set a config key: `ackReaction`, `replyToMode`, `textChunkLimit`, `chunkMode`, `mentionPatterns`, `dmUser`. |
 
 ## Config file
 
@@ -177,6 +183,9 @@ Configure outbound behavior with `/discord:access set <key> <value>`.
   "textChunkLimit": 2000,
 
   // length = cut at limit. newline = prefer paragraph boundaries.
-  "chunkMode": "newline"
+  "chunkMode": "newline",
+
+  // Who chat_id "dm" means. Optional when allowFrom has exactly one user.
+  "dmUser": "184695080709324800"
 }
 ```

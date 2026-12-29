@@ -34,6 +34,7 @@ import { randomBytes } from 'crypto'
 import { readFileSync, writeFileSync, mkdirSync, readdirSync, rmSync, statSync, renameSync, realpathSync, chmodSync } from 'fs'
 import { homedir } from 'os'
 import { join, sep } from 'path'
+import { DM_ALIAS, badChannelMessage, dmAliasError, dmUserOf, isBadChannelId } from './targets'
 
 const STATE_DIR = process.env.DISCORD_STATE_DIR ?? join(homedir(), '.claude', 'channels', 'discord')
 const ACCESS_FILE = join(STATE_DIR, 'access.json')
@@ -125,6 +126,8 @@ type Access = {
   textChunkLimit?: number
   /** Split on paragraph boundaries instead of hard char count. */
   chunkMode?: 'length' | 'newline'
+  /** User ID that chat_id "dm" stands for. Must be in allowFrom. Default: allowFrom's only entry. */
+  dmUser?: string
 }
 
 function defaultAccess(): Access {
@@ -171,6 +174,7 @@ function readAccessFile(): Access {
       replyToMode: parsed.replyToMode,
       textChunkLimit: parsed.textChunkLimit,
       chunkMode: parsed.chunkMode,
+      dmUser: parsed.dmUser,
     }
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') return defaultAccess()
@@ -443,12 +447,33 @@ async function fetchTextChannel(id: string) {
   return ch
 }
 
+// "dm" → the DM channel id for the configured user. Opening a DM is idempotent
+// and sends nothing. The result still goes through the outbound gate below.
+async function resolveDmAlias(access: Access): Promise<string> {
+  const userId = dmUserOf(access)
+  if (!userId) throw new Error(dmAliasError(access))
+  for (const [chatId, u] of dmChannelUsers) if (u === userId) return chatId
+  const dm = await client.users.createDM(userId)
+  dmChannelUsers.set(dm.id, userId)
+  return dm.id
+}
+
 // Outbound gate — tools can only target chats the inbound gate would deliver
 // from. DM channel ID ≠ user ID, so we inspect the fetched channel's type.
 // Thread → parent lookup mirrors the inbound gate.
-async function fetchAllowedChannel(id: string) {
-  const ch = await fetchTextChannel(id)
+async function fetchAllowedChannel(target: string) {
   const access = loadAccess()
+  const id = target === DM_ALIAS ? await resolveDmAlias(access) : target
+  const ch = await fetchTextChannel(id).catch(err => {
+    if (!isBadChannelId(err)) throw err
+    throw new Error(
+      badChannelMessage(id, {
+        dmIds: [...dmChannelUsers].filter(([, u]) => access.allowFrom.includes(u)).map(([c]) => c),
+        groupIds: Object.keys(access.groups),
+        dmAliasWorks: dmUserOf(access) !== undefined,
+      }),
+    )
+  })
   if (ch.type === ChannelType.DM) {
     // Resolving "who is the human on the other end of this DM" has three
     // sources, none of them individually trustworthy:
@@ -544,7 +569,7 @@ const mcp = new Server(
     instructions: [
       'The sender reads Discord, not this session. Anything you want them to see must go through the reply tool — your transcript output never reaches their chat.',
       '',
-      'Messages from Discord arrive as <channel source="discord" chat_id="..." message_id="..." user="..." ts="...">. If the tag has attachment_count, the attachments attribute lists name/type/size — call download_attachment(chat_id, message_id) to fetch them. Reply with the reply tool — pass chat_id back. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
+      'Messages from Discord arrive as <channel source="discord" chat_id="..." message_id="..." user="..." ts="...">. If the tag has attachment_count, the attachments attribute lists name/type/size — call download_attachment(chat_id, message_id) to fetch them. Reply with the reply tool — pass chat_id back. If the tag has chat_alias="dm", pass "dm" as the chat_id instead of the number: it always means the DM with your user and cannot be mistyped. Use reply_to (set to a message_id) only when replying to an earlier message; the latest message doesn\'t need a quote-reply, omit reply_to for normal responses.',
       '',
       'reply accepts file paths (files: ["/abs/path.png"]) for attachments. Use react to add emoji reactions, and edit_message for interim progress updates. Edits don\'t trigger push notifications — when a long task completes, send a new reply so the user\'s device pings.',
       '',
@@ -608,16 +633,18 @@ mcp.setNotificationHandler(
   },
 )
 
+const CHAT_ID_HELP = 'Channel ID copied from the inbound message, or "dm" for the DM with your user.'
+
 mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   tools: [
     {
       name: 'reply',
       description:
-        'Reply on Discord. Pass chat_id from the inbound message. Optionally pass reply_to (message_id) for threading, and files (absolute paths) to attach images or other files.',
+        'Reply on Discord. Pass chat_id from the inbound message, or "dm" for the DM with your user. Optionally pass reply_to (message_id) for threading, and files (absolute paths) to attach images or other files.',
       inputSchema: {
         type: 'object',
         properties: {
-          chat_id: { type: 'string' },
+          chat_id: { type: 'string', description: CHAT_ID_HELP },
           text: { type: 'string' },
           reply_to: {
             type: 'string',
@@ -638,7 +665,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
-          chat_id: { type: 'string' },
+          chat_id: { type: 'string', description: CHAT_ID_HELP },
           message_id: { type: 'string' },
           emoji: { type: 'string' },
         },
@@ -651,7 +678,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
-          chat_id: { type: 'string' },
+          chat_id: { type: 'string', description: CHAT_ID_HELP },
           message_id: { type: 'string' },
           text: { type: 'string' },
         },
@@ -664,7 +691,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
-          chat_id: { type: 'string' },
+          chat_id: { type: 'string', description: CHAT_ID_HELP },
           message_id: { type: 'string' },
         },
         required: ['chat_id', 'message_id'],
@@ -677,7 +704,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
       inputSchema: {
         type: 'object',
         properties: {
-          channel: { type: 'string' },
+          channel: { type: 'string', description: CHAT_ID_HELP },
           limit: {
             type: 'number',
             description: 'Max messages (default 20, Discord caps at 100).',
@@ -1011,6 +1038,10 @@ async function handleInbound(msg: Message): Promise<void> {
       content,
       meta: {
         chat_id,
+        // Only when "dm" would land in this same chat, so it is safe to use as given.
+        ...(msg.channel.type === ChannelType.DM && dmUserOf(access) === msg.author.id
+          ? { chat_alias: DM_ALIAS }
+          : {}),
         message_id: msg.id,
         user: msg.author.username,
         user_id: msg.author.id,
